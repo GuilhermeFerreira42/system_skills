@@ -1,0 +1,17 @@
+{
+  "titulo": "Meu Projeto",
+  "subtitulo": "vista panorâmica gerada pela skill grafo-panoramico",
+  "vocabulario": {"grupo": "Módulo", "arquivo": "Arquivo"},
+  "grupos": [
+    {"id": "modulo-exemplo", "nome": "Módulo Exemplo", "cor": "#65dbc9",
+     "pai": "Área 1", "andar": 1, "andar_nome": "Tela",
+     "padroes": ["src/modulo-exemplo/"]}
+  ],
+  "proibidas": [
+    {"nome": "Área 1 não importa a Área 2", "de": "src/area1/", "para": "src/area2/"}
+  ],
+  "tetos": [
+    {"nome": "Arquivo principal não passa de 500 linhas", "padrao": "src/main.ts", "max_linhas": 500}
+  ],
+  "descricao_regras": ["Adapte grupos, proibições e tetos ao seu projeto. Sem este arquivo, o coletor agrupa por pasta."]
+}

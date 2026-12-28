@@ -1,0 +1,503 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITULO__ — Grafo Panorâmico</title>
+<style>
+  :root{--bg:#0d1117;--painel:#161b22;--borda:#30363d;--txt:#e6edf3;--mut:#8b949e;--acc:#65dbc9;--vermelho:#ff7b72}
+  *{box-sizing:border-box} body{margin:0;font:14px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--txt);overflow:hidden}
+  header{display:flex;gap:8px;align-items:center;padding:10px 14px;background:var(--painel);border-bottom:1px solid var(--borda);flex-wrap:wrap}
+  header h1{font-size:16px;margin:0 10px 0 0} header .sub{color:var(--mut);font-size:12px;width:100%}
+  button{background:#21262d;color:var(--txt);border:1px solid var(--borda);border-radius:6px;padding:6px 12px;cursor:pointer}
+  button.ativo{background:var(--acc);color:#06251f;font-weight:600}
+  input[type=search]{background:#0d1117;color:var(--txt);border:1px solid var(--borda);border-radius:6px;padding:6px 10px;min-width:220px}
+  label{color:var(--mut);font-size:13px;display:flex;gap:5px;align-items:center}
+  #wrap{display:flex;height:calc(100vh - 92px)}
+  #palco{flex:1;position:relative} canvas{cursor:grab} canvas:active{cursor:grabbing} canvas{position:absolute;inset:0;width:100%;height:100%;cursor:grab}
+  aside{width:340px;background:var(--painel);border-left:1px solid var(--borda);padding:14px;overflow:auto}
+  aside h2{font-size:15px;margin:0 0 4px;word-break:break-all} aside .mut{color:var(--mut);font-size:12px}
+  aside ul{padding-left:16px;margin:6px 0} aside li{word-break:break-all;margin:2px 0}
+  .badge{display:inline-block;border:1px solid var(--borda);border-radius:20px;padding:1px 8px;margin:2px 2px 2px 0;font-size:12px}
+  .viol{color:var(--vermelho)} #dica{position:absolute;left:12px;bottom:10px;color:var(--mut);font-size:12px;background:rgba(13,17,23,.8);padding:4px 8px;border-radius:6px}
+  #resultados{position:absolute;top:92px;left:14px;background:var(--painel);border:1px solid var(--borda);border-radius:8px;max-height:300px;overflow:auto;z-index:5;min-width:340px}
+  #resultados div{padding:7px 10px;cursor:pointer;word-break:break-all} #resultados div:hover{background:#21262d}
+</style>
+</head>
+<body>
+<header>
+  <h1 id="titulo"></h1>
+  <button data-vista="caixas" class="ativo">1 · Caixas (condomínio)</button>
+  <button data-vista="matriz">2 · Matriz</button>
+  <button data-vista="andares">3 · Andares</button>
+  <button data-vista="hierarquia">Hierarquia (camadas)</button>
+  <button data-vista="hierarquia-arquivos">Arquivos em camadas</button>
+  <button data-vista="grupos">Grafo livre</button>
+  <button data-vista="arquivos">Arquivos (projeto inteiro)</button>
+  <button data-vista="cidade">Cidade (peso)</button>
+  <input type="search" id="busca" placeholder="Buscar arquivo, grupo, export…">
+  <label><input type="checkbox" id="mostrarTestes"> testes</label>
+  <label><input type="checkbox" id="soVizinhos"> só vizinhos do selecionado</label>
+  <span class="sub" id="subtitulo"></span>
+</header>
+<div id="resultados" hidden></div>
+<div id="wrap">
+  <div id="palco"><canvas id="cv"></canvas><div id="dica">arraste para mover · roda para zoom · clique num nó para detalhar · duplo clique num grupo abre os arquivos dele</div></div>
+  <aside id="painel"></aside>
+</div>
+<script>
+const DADOS = __DADOS_JSON__;
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const painel = document.getElementById('painel');
+document.getElementById('titulo').textContent = DADOS._meta.titulo;
+document.getElementById('subtitulo').textContent =
+  DADOS._meta.subtitulo + ' · ' + DADOS._meta.total_arquivos + ' arquivos (' +
+  DADOS._meta.total_testes + ' de teste) · ' + DADOS._meta.total_arestas +
+  ' ligações · ' + DADOS._meta.ciclos + ' ciclo(s) · ' + DADOS.violacoes.length + ' violação(ões) de regra';
+console.log('✓ Grafo carregado: ' + DADOS.grupos.length + ' grupos, ' + DADOS.nos.length +
+            ' arquivos, ' + DADOS.arestas.length + ' ligações');
+
+const grupoPorId = Object.fromEntries(DADOS.grupos.map(g => [g.id, g]));
+const noPorId = Object.fromEntries(DADOS.nos.map(n => [n.id, n]));
+let vista = 'caixas', selecionado = null, focoGrupo = null;
+let cam = {x: 0, y: 0, k: 1};
+let camFixa = {x: 0, y: 0, k: 1}; // caixas/matriz/andares: arrastar e zoom próprios
+let nos = [], arestas = [], porId = {};
+
+function semente(s){ let h = 2166136261; for (const c of s) h = Math.imul(h ^ c.charCodeAt(0), 16777619); return () => (h = Math.imul(h ^ (h >>> 15), 2246822507)) / 4294967295; }
+
+function montar(){
+  if (['caixas','matriz','andares','cidade'].includes(vista)){ nos = []; arestas = []; porId = {}; desenhar(); return; }
+  const mostrarTestes = document.getElementById('mostrarTestes').checked;
+  const soVizinhos = document.getElementById('soVizinhos').checked;
+  nos = []; arestas = []; porId = {};
+  if (vista === 'grupos' || (vista === 'hierarquia' && !focoGrupo)){
+    for (const g of DADOS.grupos.filter(g => mostrarTestes || g.arquivos > (g.testes||0))){
+      const n = {id: g.id, rotulo: g.nome, grupo: g.id, cor: g.cor,
+                 raio: 16 + Math.sqrt(g.linhas) / 4, dados: g, tipo: 'grupo'};
+      nos.push(n); porId[n.id] = n;
+    }
+    arestas = DADOS.arestas_grupo.filter(a => porId[a.origem] && porId[a.destino]).map(a => ({o: a.origem, d: a.destino, peso: a.peso}));
+  } else if (vista === 'arquivos' || vista === 'hierarquia' || vista === 'hierarquia-arquivos'){
+    let lista = DADOS.nos.filter(n => mostrarTestes || !n.teste);
+    if (focoGrupo) lista = lista.filter(n => n.grupo === focoGrupo ||
+      DADOS.arestas.some(a => (a.origem === n.id && noPorId[a.destino]?.grupo === focoGrupo) ||
+                              (a.destino === n.id && noPorId[a.origem]?.grupo === focoGrupo)));
+    if (soVizinhos && selecionado && noPorId[selecionado]){
+      const viz = new Set([selecionado]);
+      for (const a of DADOS.arestas){ if (a.origem === selecionado) viz.add(a.destino); if (a.destino === selecionado) viz.add(a.origem); }
+      lista = lista.filter(n => viz.has(n.id));
+    }
+    const ids = new Set(lista.map(n => n.id));
+    for (const n of lista){
+      const no = {id: n.id, rotulo: n.nome, grupo: n.grupo, cor: grupoPorId[n.grupo]?.cor || '#888',
+                  raio: 3 + Math.sqrt(n.linhas) / 3 + Math.min(8, (n.fan_in + n.fan_out) / 4),
+                  dados: n, tipo: 'arquivo'};
+      nos.push(no); porId[no.id] = no;
+    }
+    arestas = DADOS.arestas.filter(a => ids.has(a.origem) && ids.has(a.destino))
+                           .map(a => ({o: a.origem, d: a.destino, peso: 1, evidencia: a.evidencia}));
+  }
+  // posição inicial determinística em círculo + simulação simples
+  const rnd = semente(vista + (focoGrupo || '') + nos.length);
+  nos.forEach((n, i) => { const a = i / Math.max(1, nos.length) * Math.PI * 2;
+    const r = 120 + rnd() * Math.max(200, nos.length * 1.6);
+    n.x = Math.cos(a) * r; n.y = Math.sin(a) * r; n.vx = 0; n.vy = 0; });
+  if (vista.startsWith('hierarquia')){ posicionarCamadas(); }
+  else {
+    cam = {x: cv.clientWidth / 2, y: cv.clientHeight / 2, k: vista === 'grupos' ? 0.9 : 0.55};
+    simular(vista === 'grupos' ? 220 : 130);
+  }
+  desenhar();
+}
+
+function posicionarCamadas(){
+  const nivel = {}; nos.forEach(n => nivel[n.id] = -1);
+  const entradas = {}; nos.forEach(n => entradas[n.id] = 0);
+  for (const e of arestas) if (entradas[e.d] !== undefined) entradas[e.d]++;
+  // raízes: quem ninguém usa (entrada do sistema); depois, quem usa quem
+  let fronteira = nos.filter(n => entradas[n.id] === 0).map(n => n.id);
+  if (!fronteira.length) fronteira = [nos.slice().sort((a,b)=>(b.dados.fan_out||0)-(a.dados.fan_out||0))[0].id];
+  let prof = 0;
+  while (fronteira.length && prof < 30){
+    const proxima = [];
+    for (const id of fronteira){
+      if (nivel[id] >= 0) continue;
+      nivel[id] = prof;
+      for (const e of arestas) if (e.o === id && nivel[e.d] < 0) proxima.push(e.d);
+    }
+    fronteira = proxima; prof++;
+  }
+  nos.forEach(n => { if (nivel[n.id] < 0) nivel[n.id] = prof; });
+  const colunas = {};
+  nos.forEach(n => { n.nivel = nivel[n.id]; (colunas[n.nivel] = colunas[n.nivel] || []).push(n); });
+  const niveis = Object.keys(colunas).map(Number).sort((a,b)=>a-b);
+  window._camadas = [];
+  niveis.forEach((nv, ci) => {
+    const col = colunas[nv].sort((a,b) =>
+      String(a.dados.grupo||'').localeCompare(String(b.dados.grupo||'')) ||
+      ((b.dados.fan_in||0)+(b.dados.fan_out||0)) - ((a.dados.fan_in||0)+(a.dados.fan_out||0)));
+    const passo = col.length > 40 ? Math.max(10, 1500 / col.length)
+                                  : Math.max(46, Math.min(110, 900 / Math.max(1, col.length)));
+    col.forEach((n, i) => { n.x = ci * 300; n.y = (i - (col.length - 1) / 2) * passo; n.vx = 0; n.vy = 0; });
+    window._camadas.push({x: ci * 300, rotulo: 'Nível ' + nv});
+  });
+  const xs = nos.map(n=>n.x), ys = nos.map(n=>n.y);
+  const minX = Math.min(...xs)-160, maxX = Math.max(...xs)+160;
+  const minY = Math.min(...ys)-90, maxY = Math.max(...ys)+90;
+  cam.k = Math.min(cv.clientWidth/(maxX-minX), cv.clientHeight/(maxY-minY), 1.1);
+  cam.x = cv.clientWidth/2 - (minX+maxX)/2*cam.k;
+  cam.y = cv.clientHeight/2 - (minY+maxY)/2*cam.k;
+}
+
+function simular(passos){
+  for (let p = 0; p < passos; p++){
+    for (let i = 0; i < nos.length; i++) for (let j = i + 1; j < nos.length; j++){
+      const a = nos[i], b = nos[j]; let dx = a.x - b.x, dy = a.y - b.y;
+      let d2 = dx * dx + dy * dy + 1; const f = 2600 / d2;
+      const d = Math.sqrt(d2); dx /= d; dy /= d;
+      a.vx += dx * f; a.vy += dy * f; b.vx -= dx * f; b.vy -= dy * f;
+    }
+    for (const e of arestas){
+      const a = porId[e.o], b = porId[e.d]; if (!a || !b) continue;
+      const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy) || 1;
+      const alvo = vista === 'grupos' ? 260 : 90, f = (d - alvo) * 0.008;
+      a.vx += dx / d * f * d / 40; a.vy += dy / d * f * d / 40;
+      b.vx -= dx / d * f * d / 40; b.vy -= dy / d * f * d / 40;
+    }
+    for (const n of nos){ n.vx += -n.x * 0.0016; n.vy += -n.y * 0.0016;
+      n.x += n.vx; n.y += n.vy; n.vx *= 0.82; n.vy *= 0.82; }
+  }
+}
+
+function desenhar(){
+  const dpr = devicePixelRatio || 1;
+  cv.width = cv.clientWidth * dpr; cv.height = cv.clientHeight * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#0d1117'; ctx.fillRect(0, 0, cv.clientWidth, cv.clientHeight);
+  if (['caixas','matriz','andares','cidade'].includes(vista)){
+    ctx.save(); ctx.translate(camFixa.x, camFixa.y); ctx.scale(camFixa.k, camFixa.k);
+    if (vista === 'caixas') desenharCaixas();
+    else if (vista === 'matriz') desenharMatriz();
+    else if (vista === 'cidade') desenharCidade();
+    else desenharAndares();
+    ctx.restore(); return;
+  }
+  ctx.save(); ctx.translate(cam.x, cam.y); ctx.scale(cam.k, cam.k);
+  if (vista.startsWith('hierarquia') && window._camadas){
+    const ys = nos.map(n=>n.y), topo = Math.min(...ys)-70, base = Math.max(...ys)+70;
+    for (const c of window._camadas){
+      ctx.strokeStyle = 'rgba(101,219,201,.14)'; ctx.lineWidth = 1/cam.k;
+      ctx.beginPath(); ctx.moveTo(c.x, topo); ctx.lineTo(c.x, base); ctx.stroke();
+      ctx.fillStyle = '#65dbc9'; ctx.font = `bold ${13/cam.k}px system-ui`; ctx.textAlign = 'center';
+      ctx.fillText(c.rotulo, c.x, topo - 14/cam.k);
+    }
+  }
+  for (const e of arestas){
+    const a = porId[e.o], b = porId[e.d]; if (!a || !b) continue;
+    const destaque = selecionado && (e.o === selecionado || e.d === selecionado);
+    ctx.strokeStyle = destaque ? '#65dbc9' : (vista.startsWith('hierarquia') ? 'rgba(139,148,158,.20)' : 'rgba(139,148,158,.28)');
+    ctx.lineWidth = (destaque ? 2 : Math.min(4, 0.6 + e.peso / 6)) / cam.k;
+    ctx.beginPath(); ctx.moveTo(a.x, a.y);
+    if (vista.startsWith('hierarquia')){ const mx = (a.x + b.x) / 2; ctx.bezierCurveTo(mx, a.y, mx, b.y, b.x, b.y); }
+    else ctx.lineTo(b.x, b.y);
+    ctx.stroke();
+    const ang = Math.atan2(b.y - a.y, b.x - a.x), tx = b.x - Math.cos(ang) * b.raio, ty = b.y - Math.sin(ang) * b.raio;
+    ctx.fillStyle = ctx.strokeStyle; ctx.beginPath();
+    ctx.moveTo(tx, ty); ctx.lineTo(tx - Math.cos(ang - .45) * 7 / cam.k, ty - Math.sin(ang - .45) * 7 / cam.k);
+    ctx.lineTo(tx - Math.cos(ang + .45) * 7 / cam.k, ty - Math.sin(ang + .45) * 7 / cam.k); ctx.fill();
+  }
+  for (const n of nos){
+    ctx.beginPath(); ctx.arc(n.x, n.y, n.raio, 0, 7);
+    ctx.fillStyle = n.cor; ctx.globalAlpha = selecionado && selecionado !== n.id ? .45 : .92; ctx.fill();
+    ctx.globalAlpha = 1;
+    if (n.dados.ciclo){ ctx.strokeStyle = '#ff7b72'; ctx.lineWidth = 2.5 / cam.k; ctx.stroke(); }
+    if (selecionado === n.id){ ctx.strokeStyle = '#fff'; ctx.lineWidth = 2 / cam.k; ctx.stroke(); }
+    if (vista === 'grupos' || vista === 'hierarquia' || cam.k > 0.85 || selecionado === n.id || n.raio > 13){
+      ctx.fillStyle = '#e6edf3'; ctx.font = `${Math.max(10, 12 / cam.k)}px system-ui`;
+      ctx.textAlign = 'center'; ctx.fillText(n.rotulo, n.x, n.y - n.raio - 5 / cam.k);
+    }
+  }
+  ctx.restore();
+}
+
+function desenharCidade(){
+  // treemap simples por grupo: área proporcional às linhas
+  const mostrarTestes = document.getElementById('mostrarTestes').checked;
+  const W = cv.clientWidth - 24, H = cv.clientHeight - 24;
+  const grupos = DADOS.grupos.map(g => ({...g,
+    arquivos: DADOS.nos.filter(n => n.grupo === g.id && (mostrarTestes || !n.teste))}))
+    .filter(g => g.arquivos.length);
+  const total = grupos.reduce((s, g) => s + g.arquivos.reduce((a, n) => a + n.linhas, 0), 0) || 1;
+  let x = 12, y = 12, linhaH = 0;
+  window._cidade = [];
+  for (const g of grupos){
+    const linhasG = g.arquivos.reduce((a, n) => a + n.linhas, 0);
+    const w = Math.max(90, W * Math.sqrt(linhasG / total) * 1.5), h = Math.max(70, H * linhasG / total * 2.2);
+    if (x + w > W + 12){ x = 12; y += linhaH + 8; linhaH = 0; }
+    ctx.strokeStyle = g.cor; ctx.lineWidth = 2; ctx.strokeRect(x, y, w, h);
+    ctx.fillStyle = g.cor; ctx.font = 'bold 12px system-ui'; ctx.textAlign = 'left';
+    ctx.fillText(g.nome + ' · ' + linhasG.toLocaleString('pt-BR') + ' linhas', x + 6, y + 16);
+    let fx = x + 4, fy = y + 22, fh = 0;
+    for (const n of g.arquivos.slice().sort((a, b) => b.linhas - a.linhas)){
+      const fw = Math.max(8, Math.sqrt(n.linhas) * 2.2), fhh = Math.max(8, Math.sqrt(n.linhas) * 1.4);
+      if (fx + fw > x + w - 4){ fx = x + 4; fy += fh + 3; fh = 0; }
+      if (fy + fhh > y + h - 4) break;
+      ctx.fillStyle = g.cor; ctx.globalAlpha = selecionado === n.id ? 1 : .55;
+      ctx.fillRect(fx, fy, fw, fhh); ctx.globalAlpha = 1;
+      window._cidade.push({id: n.id, x: fx, y: fy, w: fw, h: fhh});
+      fx += fw + 3; fh = Math.max(fh, fhh);
+    }
+    x += w + 8; linhaH = Math.max(linhaH, h);
+  }
+}
+
+
+function gruposVisiveis(){
+  const mostrarTestes = document.getElementById('mostrarTestes').checked;
+  return DADOS.grupos.filter(g => mostrarTestes || g.arquivos > (g.testes||0));
+}
+function texto(txt, x, y, cor, tam, peso){
+  ctx.fillStyle = cor || '#e6edf3'; ctx.font = (peso||'') + ' ' + (tam||12) + 'px system-ui';
+  ctx.textAlign = 'left'; ctx.fillText(txt, x, y);
+}
+
+/* 1 · CAIXAS: condomínio > bairro > casa > arquivos */
+function desenharCaixas(){
+  const W = cv.clientWidth;
+  const grupos = gruposVisiveis();
+  const bairros = {};
+  grupos.forEach(g => { const b = g.pai || 'Projeto'; (bairros[b] = bairros[b] || []).push(g); });
+  const lista = Object.entries(bairros).map(([nome, casas]) =>
+    ({nome, casas: casas.slice().sort((a,c)=>c.linhas-a.linhas),
+     linhas: casas.reduce((a,c)=>a+c.linhas,0)}))
+    .sort((a,b)=>b.linhas-a.linhas);
+  window._hit = [];
+  let y = 10;
+  for (const b of lista){
+    const bw = Math.max(320, W - 20);
+    // primeiro mede as casas em linhas, para o bairro ter a altura exata do conteúdo
+    const pos = [];
+    let cx = 18, cy = 0, alturaLinha = 0;
+    for (const c of b.casas){
+      const cw = Math.max(150, Math.min(340, 90 + Math.sqrt(c.linhas) * 2.2));
+      const qtd = DADOS.nos.filter(n => n.grupo === c.id && !n.teste).length;
+      const cols = Math.max(4, Math.floor((cw-10)/7));
+      const linhasPontos = Math.ceil(qtd / cols);
+      const chh = Math.max(64, 40 + linhasPontos * 7);
+      if (cx + cw > 10 + bw - 8 && cx > 18){ cx = 18; cy += alturaLinha + 8; alturaLinha = 0; }
+      pos.push({c, x: cx, y: cy, w: cw, h: chh, qtd, cols});
+      cx += cw + 8; alturaLinha = Math.max(alturaLinha, chh);
+    }
+    const bh = 46 + cy + alturaLinha + 10;
+    ctx.strokeStyle = '#65dbc9'; ctx.lineWidth = 2; ctx.strokeRect(10, y, bw, bh);
+    texto(b.nome, 18, y+20, '#65dbc9', 15, 'bold');
+    texto(b.linhas.toLocaleString('pt-BR') + ' linhas', 18, y+37, '#8b949e', 11);
+    for (const q of pos){
+      const c = q.c, px = q.x, py = y + 46 + q.y;
+      ctx.strokeStyle = c.cor; ctx.lineWidth = selecionado === c.id ? 3 : 1.5;
+      ctx.fillStyle = c.cor; ctx.globalAlpha = .13; ctx.fillRect(px, py, q.w, q.h); ctx.globalAlpha = 1;
+      ctx.strokeRect(px, py, q.w, q.h);
+      texto(c.nome.length > 30 ? c.nome.slice(0,29)+'…' : c.nome, px+6, py+16, '#e6edf3', 11, 'bold');
+      texto(c.arquivos + ' arq · ' + c.linhas.toLocaleString('pt-BR') + ' linhas', px+6, py+30, '#8b949e', 10);
+      ctx.fillStyle = c.cor;
+      for (let i=0;i<q.qtd;i++)
+        ctx.fillRect(px+6+(i%q.cols)*7, py+38+Math.floor(i/q.cols)*7, 4, 4);
+      window._hit.push({id:c.id, x:px, y:py, w:q.w, h:q.h});
+    }
+    y += bh + 12;
+  }
+  texto('Arraste para mover · roda do mouse para zoom · clique numa casa para detalhar', 12, y + 8, '#8b949e', 12);
+}
+
+/* 2 · MATRIZ: linha usa coluna */
+function desenharMatriz(){
+  const grupos = gruposVisiveis().slice().sort((a,b) =>
+    String(a.pai||'').localeCompare(String(b.pai||'')) || b.linhas-a.linhas);
+  const n = grupos.length;
+  const rot = 190, topo = 150;
+  const cel = Math.max(18, Math.min(38, (cv.clientWidth-rot-30)/n, (cv.clientHeight-topo-30)/n));
+  const peso = {};
+  DADOS.arestas_grupo.forEach(a => peso[a.origem+'|'+a.destino] = a.peso);
+  window._hit = [];
+  texto('Leia assim: a linha USA a coluna. Número = quantas ligações.', 12, 24, '#65dbc9', 14, 'bold');
+  grupos.forEach((g,i) => {
+    texto(g.nome.length>30?g.nome.slice(0,29)+'…':g.nome, 8, topo+i*cel+cel/2+4, '#e6edf3', 11);
+    ctx.save(); ctx.translate(rot+i*cel+cel/2, topo-8); ctx.rotate(-Math.PI/3);
+    ctx.fillStyle = g.cor; ctx.font = '11px system-ui'; ctx.textAlign = 'left';
+    ctx.fillText(g.nome.length>26?g.nome.slice(0,25)+'…':g.nome, 0, 0); ctx.restore();
+  });
+  grupos.forEach((gl,i) => grupos.forEach((gc,j) => {
+    const px = rot+j*cel, py = topo+i*cel;
+    ctx.strokeStyle = 'rgba(48,54,61,.9)'; ctx.lineWidth = 1; ctx.strokeRect(px, py, cel, cel);
+    if (i === j){ ctx.fillStyle = 'rgba(139,148,158,.25)'; ctx.fillRect(px,py,cel,cel); return; }
+    const v = peso[gl.id+'|'+gc.id] || 0;
+    if (v){
+      ctx.fillStyle = gc.cor; ctx.globalAlpha = Math.min(1, .25 + Math.log10(v+1)/1.6);
+      ctx.fillRect(px+1, py+1, cel-2, cel-2); ctx.globalAlpha = 1;
+      if (cel >= 24){ ctx.fillStyle = '#0d1117'; ctx.font = 'bold 11px system-ui';
+        ctx.textAlign = 'center'; ctx.fillText(v, px+cel/2, py+cel/2+4); ctx.textAlign = 'left'; }
+    }
+    window._hit.push({id:gl.id, par:gc.id, x:px, y:py, w:cel, h:cel});
+  }));
+}
+
+/* 3 · ANDARES: camadas horizontais empilhadas */
+function desenharAndares(){
+  const W = cv.clientWidth, H = cv.clientHeight;
+  const grupos = gruposVisiveis();
+  const andares = {};
+  grupos.forEach(g => { const a = (g.andar ?? 9); (andares[a] = andares[a] || {nome:g.andar_nome||('Andar '+a), casas:[]}).casas.push(g); });
+  const niveis = Object.keys(andares).map(Number).sort((a,b)=>a-b);
+  const alt = (H-20)/niveis.length;
+  const pos = {};
+  window._hit = [];
+  niveis.forEach((nv,i) => {
+    const y = 10+i*alt;
+    ctx.fillStyle = i%2 ? 'rgba(101,219,201,.05)' : 'rgba(101,219,201,.10)';
+    ctx.fillRect(10, y, W-20, alt-6);
+    texto('Andar ' + nv + ' · ' + andares[nv].nome, 18, y+20, '#65dbc9', 13, 'bold');
+    const casas = andares[nv].casas.slice().sort((a,b)=>b.linhas-a.linhas);
+    const total = casas.reduce((a,c)=>a+c.linhas,0) || 1;
+    let x = 18;
+    for (const c of casas){
+      const cw = Math.max(120, (W-70) * Math.sqrt(c.linhas/total) / casas.length * 1.9);
+      const chh = alt-52;
+      ctx.strokeStyle = c.cor; ctx.lineWidth = selecionado === c.id ? 3 : 1.5;
+      ctx.fillStyle = c.cor; ctx.globalAlpha = .15; ctx.fillRect(x, y+28, cw, chh); ctx.globalAlpha = 1;
+      ctx.strokeRect(x, y+28, cw, chh);
+      texto(c.nome.length>24?c.nome.slice(0,23)+'…':c.nome, x+6, y+46, '#e6edf3', 12, 'bold');
+      texto(c.arquivos+' arq · '+c.linhas.toLocaleString('pt-BR')+' linhas', x+6, y+62, '#8b949e', 10);
+      texto('entra '+c.fan_in+' · sai '+c.fan_out, x+6, y+76, '#8b949e', 10);
+      pos[c.id] = {x:x+cw/2, y:y+28+chh/2};
+      window._hit.push({id:c.id, x, y:y+28, w:cw, h:chh});
+      x += cw + 10;
+    }
+  });
+  // fios entre andares (só ligações fortes, para não virar teia)
+  for (const a of DADOS.arestas_grupo){
+    if (a.peso < 4 || !pos[a.origem] || !pos[a.destino]) continue;
+    const p1 = pos[a.origem], p2 = pos[a.destino];
+    if (Math.abs(p1.y-p2.y) < 5) continue;
+    const destaque = selecionado && (a.origem===selecionado || a.destino===selecionado);
+    ctx.strokeStyle = destaque ? '#65dbc9' : 'rgba(139,148,158,.22)';
+    ctx.lineWidth = destaque ? 2 : Math.min(3, .6+a.peso/14);
+    ctx.beginPath(); ctx.moveTo(p1.x,p1.y);
+    ctx.bezierCurveTo(p1.x,(p1.y+p2.y)/2,p2.x,(p1.y+p2.y)/2,p2.x,p2.y); ctx.stroke();
+  }
+}
+
+function detalharPar(origem, destino){
+  const lig = DADOS.arestas.filter(a => noPorId[a.origem]?.grupo===origem && noPorId[a.destino]?.grupo===destino);
+  painel.innerHTML = '<h2>' + (grupoPorId[origem]?.nome||origem) + ' → ' + (grupoPorId[destino]?.nome||destino) + '</h2>' +
+    '<div class="mut">' + lig.length + ' ligação(ões): a casa da esquerda usa a da direita.</div><ul>' +
+    lig.slice(0,30).map(a=>'<li>'+a.origem+' → '+a.destino+'<br><span class="mut">'+a.evidencia+'</span></li>').join('') + '</ul>';
+}
+
+function detalhar(id){
+  selecionado = id;
+  const g = grupoPorId[id], n = noPorId[id];
+  if (g && vista !== 'arquivos' && vista !== 'hierarquia-arquivos' && vista !== 'cidade'){
+    const lig = DADOS.arestas_grupo.filter(a => a.origem === id || a.destino === id)
+      .sort((a, b) => b.peso - a.peso)
+      .map(a => `<li>${a.origem === id ? '→' : '←'} ${grupoPorId[a.origem === id ? a.destino : a.origem]?.nome || ''} (${a.peso} ligações)</li>`).join('');
+    const maiores = DADOS.nos.filter(x => x.grupo === id).sort((a, b) => b.linhas - a.linhas).slice(0, 12)
+      .map(x => `<li>${x.id} — ${x.linhas} linhas, entra ${x.fan_in}, sai ${x.fan_out}</li>`).join('');
+    painel.innerHTML = `<h2>${g.nome}</h2><div class="mut">${g.arquivos} arquivos · ${g.linhas.toLocaleString('pt-BR')} linhas · entra ${g.fan_in} · sai ${g.fan_out}</div>
+      <p><button onclick="abrirGrupo('${id}')">Abrir arquivos deste grupo</button></p>
+      <h3>Ligações com outros grupos</h3><ul>${lig || '<li>nenhuma</li>'}</ul>
+      <h3>Maiores arquivos</h3><ul>${maiores}</ul>`;
+  } else if (n){
+    const entra = DADOS.arestas.filter(a => a.destino === id), sai = DADOS.arestas.filter(a => a.origem === id);
+    painel.innerHTML = `<h2>${n.nome}</h2><div class="mut">${id}</div>
+      <p><span class="badge">${grupoPorId[n.grupo]?.nome || n.grupo}</span>
+      <span class="badge">${n.linhas} linhas</span><span class="badge">entra ${n.fan_in}</span>
+      <span class="badge">sai ${n.fan_out}</span>${n.ciclo ? '<span class="badge viol">em ciclo</span>' : ''}
+      ${n.teste ? '<span class="badge">teste</span>' : ''}</p>
+      ${n.exports.length ? '<h3>Oferece (exports)</h3><p>' + n.exports.map(e => `<span class="badge">${e}</span>`).join('') + '</p>' : ''}
+      ${n.externos.length ? '<h3>Pacotes externos</h3><p>' + n.externos.map(e => `<span class="badge">${e}</span>`).join('') + '</p>' : ''}
+      <h3>Quem depende dele (${entra.length})</h3><ul>${entra.slice(0, 30).map(a => `<li>${a.origem}<br><span class="mut">${a.evidencia}</span></li>`).join('') || '<li>ninguém</li>'}</ul>
+      <h3>De quem ele depende (${sai.length})</h3><ul>${sai.slice(0, 30).map(a => `<li>${a.destino}<br><span class="mut">${a.evidencia}</span></li>`).join('') || '<li>ninguém</li>'}</ul>`;
+  }
+  desenhar();
+}
+window.abrirGrupo = id => { focoGrupo = id; trocarVista('hierarquia'); };
+
+function painelInicial(){
+  const hubs = DADOS.nos.filter(n => !n.teste).slice()
+    .sort((a, b) => (b.fan_in + b.fan_out) - (a.fan_in + a.fan_out)).slice(0, 10)
+    .map(n => `<li><a href="#" onclick="irPara('${n.id}');return false" style="color:var(--acc)">${n.id}</a> — entra ${n.fan_in}, sai ${n.fan_out}, ${n.linhas} linhas</li>`).join('');
+  const viol = DADOS.violacoes.slice(0, 30)
+    .map(v => `<li class="viol">${v.regra}<br><span class="mut">${v.evidencia}</span></li>`).join('');
+  painel.innerHTML = `<h2>Visão geral</h2>
+    <div class="mut">De longe: os grupos e os fios entre eles. Clique num grupo para detalhar, duplo clique para abrir os arquivos dele. Na vista Arquivos, o projeto inteiro de uma vez — os centros de gravidade aparecem sozinhos.</div>
+    <h3>Centros de gravidade</h3><ul>${hubs}</ul>
+    <h3>Regras declaradas</h3><ul>${(DADOS.regras || []).map(r => `<li>${r}</li>`).join('') || '<li>nenhuma declarada</li>'}</ul>
+    <h3>Violações (${DADOS.violacoes.length})</h3><ul>${viol || '<li>nenhuma</li>'}</ul>
+    <h3>Ciclos (${DADOS.ciclos.length})</h3><ul>${DADOS.ciclos.slice(0, 10).map(c => `<li>${c.join(' ↔ ')}</li>`).join('') || '<li>nenhum</li>'}</ul>`;
+}
+window.irPara = id => { focoGrupo = null; trocarVista('arquivos'); detalhar(id); };
+
+function trocarVista(v){
+  vista = v; camFixa = {x: 0, y: 0, k: 1};
+  document.querySelectorAll('[data-vista]').forEach(b => b.classList.toggle('ativo', b.dataset.vista === v));
+  if (v === 'grupos' || v === 'hierarquia') focoGrupo = focoGrupo && v === 'hierarquia' ? focoGrupo : null;
+  montar();
+}
+document.querySelectorAll('[data-vista]').forEach(b => b.onclick = () => { if (b.dataset.vista !== 'arquivos') focoGrupo = null; trocarVista(b.dataset.vista); });
+document.getElementById('mostrarTestes').onchange = montar;
+document.getElementById('soVizinhos').onchange = montar;
+
+let arrastando = null, ultimo = null, inicioArrasto = null;
+cv.addEventListener('pointerdown', e => { ultimo = {x: e.offsetX, y: e.offsetY}; inicioArrasto = {x: e.offsetX, y: e.offsetY};
+  const p = mundo(e); arrastando = nos.find(n => Math.hypot(n.x - p.x, n.y - p.y) < n.raio + 4) || 'camera'; });
+cv.addEventListener('pointermove', e => { if (!arrastando) return;
+  const dx = e.offsetX - ultimo.x, dy = e.offsetY - ultimo.y; ultimo = {x: e.offsetX, y: e.offsetY};
+  if (arrastando === 'camera'){ if (['caixas','matriz','andares','cidade'].includes(vista)){ camFixa.x += dx; camFixa.y += dy; } else { cam.x += dx; cam.y += dy; } }
+  else { arrastando.x += dx / cam.k; arrastando.y += dy / cam.k; }
+  desenhar(); });
+cv.addEventListener('pointerup', e => { const eraCamera = arrastando === 'camera';
+  if (arrastando && !eraCamera) detalhar(arrastando.id);
+  else if (['caixas','matriz','andares'].includes(vista) && window._hit && Math.hypot(e.offsetX-inicioArrasto.x, e.offsetY-inicioArrasto.y) < 5){
+    const px = (e.offsetX - camFixa.x) / camFixa.k, py = (e.offsetY - camFixa.y) / camFixa.k;
+    const hit = window._hit.find(h => px>=h.x && px<=h.x+h.w && py>=h.y && py<=h.y+h.h);
+    if (hit && hit.par && hit.par !== hit.id) detalharPar(hit.id, hit.par);
+    else if (hit) detalhar(hit.id);
+  }
+  else if (vista === 'cidade' && window._cidade && Math.hypot(e.offsetX-inicioArrasto.x, e.offsetY-inicioArrasto.y) < 5){
+    const px = (e.offsetX - camFixa.x) / camFixa.k, py = (e.offsetY - camFixa.y) / camFixa.k;
+    const c = window._cidade.find(c => px >= c.x && px <= c.x + c.w && py >= c.y && py <= c.y + c.h);
+    if (c) detalhar(c.id);
+  }
+  arrastando = null; });
+cv.addEventListener('dblclick', e => { const p = mundo(e);
+  const n = nos.find(n => Math.hypot(n.x - p.x, n.y - p.y) < n.raio + 4);
+  if (n && n.tipo === 'grupo') abrirGrupo(n.id); });
+cv.addEventListener('wheel', e => { e.preventDefault();
+  if (['caixas','matriz','andares','cidade'].includes(vista)){
+    const f = e.deltaY < 0 ? 1.15 : .87, k2 = Math.min(4, Math.max(.15, camFixa.k * f));
+    camFixa.x = e.offsetX - (e.offsetX - camFixa.x) * k2 / camFixa.k;
+    camFixa.y = e.offsetY - (e.offsetY - camFixa.y) * k2 / camFixa.k;
+    camFixa.k = k2; desenhar(); return;
+  }
+  const antes = mundo(e); cam.k = Math.min(4, Math.max(.08, cam.k * (e.deltaY < 0 ? 1.15 : .87)));
+  const depois = mundo(e); cam.x += (depois.x - antes.x) * cam.k; cam.y += (depois.y - antes.y) * cam.k;
+  desenhar(); }, {passive: false});
+function mundo(e){ return {x: (e.offsetX - cam.x) / cam.k, y: (e.offsetY - cam.y) / cam.k}; }
+
+const busca = document.getElementById('busca'), resultados = document.getElementById('resultados');
+busca.addEventListener('input', () => {
+  const q = busca.value.trim().toLowerCase();
+  if (q.length < 2){ resultados.hidden = true; return; }
+  const achados = DADOS.nos.filter(n => n.id.toLowerCase().includes(q) ||
+    n.exports.some(e => e.toLowerCase().includes(q))).slice(0, 25);
+  resultados.innerHTML = achados.map(n => `<div data-id="${n.id}">${n.id} <span class="mut">${n.linhas} linhas</span></div>`).join('') || '<div>nada encontrado</div>';
+  resultados.hidden = false;
+  resultados.querySelectorAll('[data-id]').forEach(d => d.onclick = () => {
+    resultados.hidden = true; irPara(d.dataset.id); });
+});
+addEventListener('resize', desenhar);
+montar(); painelInicial();
+</script>
+</body>
+</html>
